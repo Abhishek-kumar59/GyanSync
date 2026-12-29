@@ -1,24 +1,27 @@
+import axios from 'axios';
 
-import { GoogleGenAI } from "@google/genai";
+// The Gemini key stays on the server. The browser calls our own API.
+const BASE_URL = (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/$/, '');
 
-// Always use const ai = new GoogleGenAI({apiKey: process.env.API_KEY});
-const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
+export interface ChatPart {
+  role: 'user' | 'model';
+  parts: { text: string }[];
+}
 
-export const getStudyAdvice = async (history: { role: 'user' | 'model', parts: { text: string }[] }[]) => {
+export const getStudyAdvice = async (history: ChatPart[]) => {
   try {
-    // Using gemini-3-flash-preview for general study advice as per guidelines
-    const response = await ai.models.generateContent({
-      model: 'gemini-3-flash-preview',
-      contents: history,
-      config: {
-        systemInstruction: "You are a helpful study assistant. Provide concise, encouraging academic advice, explain difficult concepts, and help students organize their study time. Keep responses friendly and motivating.",
+    const token = localStorage.getItem('token');
+    const response = await axios.post(
+      `${BASE_URL}/api/gemini`,
+      { history },
+      {
+        headers: { Authorization: `Bearer ${token}` },
+        timeout: 30000
       }
-    });
-
-    // Accessing .text property directly
-    return  response.text || "I'm sorry, I couldn't process that.";
+    );
+    return response.data.response || "I'm sorry, I couldn't process that.";
   } catch (error) {
-    console.error("Gemini API Error:", error);
-    return "The study assistant is currently taking a break. Please try again later.";
+    console.error('Gemini API Error:', error);
+    return 'The study assistant is currently taking a break. Please try again later.';
   }
 };

@@ -5,17 +5,91 @@ const multer = require('multer');
 const cookieParser = require('cookie-parser');
 require('dotenv').config();
 
+const crypto = require('crypto');
 const { sendPasswordResetEmail, sendWelcomeEmail } = require('./utils/emailService');
+
+// Strong password rule: at least 8 characters with a letter, a number, and a special character
+const PASSWORD_RULE_MESSAGE = 'Password must be at least 8 characters and include a letter, a number, and a special character';
+const isStrongPassword = (password) => {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128) return false;
+  return /[A-Za-z]/.test(password) && /\d/.test(password) && /[^A-Za-z0-9]/.test(password);
+};
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const isEmail = (email) => typeof email === 'string' && email.length <= 254 && EMAIL_REGEX.test(email);
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const hashResetToken = (token) => crypto.createHash('sha256').update(token).digest('hex');
+
+// Simple in-memory rate limiter (per IP address)
+const makeRateLimit = ({ windowMs, max, message }) => {
+  const hits = new Map();
+  const cleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, entry] of hits) {
+      if (entry.resetAt <= now) hits.delete(key);
+    }
+  }, 5 * 60 * 1000);
+  if (cleanup.unref) cleanup.unref();
+
+  return (req, res, next) => {
+    const key = req.ip || 'unknown';
+    const now = Date.now();
+    const entry = hits.get(key);
+    if (!entry || entry.resetAt <= now) {
+      hits.set(key, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+    entry.count += 1;
+    if (entry.count > max) {
+      res.setHeader('Retry-After', String(Math.ceil((entry.resetAt - now) / 1000)));
+      return res.status(429).json({ message });
+    }
+    next();
+  };
+};
+
+const loginLimiter = makeRateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many login attempts. Please try again later.' });
+const signupLimiter = makeRateLimit({ windowMs: 60 * 60 * 1000, max: 10, message: 'Too many signup attempts. Please try again later.' });
+const resetRequestLimiter = makeRateLimit({ windowMs: 15 * 60 * 1000, max: 5, message: 'Too many reset requests. Please try again later.' });
+const resetPasswordLimiter = makeRateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many reset attempts. Please try again later.' });
+const changePasswordLimiter = makeRateLimit({ windowMs: 15 * 60 * 1000, max: 10, message: 'Too many password change attempts. Please try again later.' });
+const geminiLimiter = makeRateLimit({ windowMs: 60 * 1000, max: 30, message: 'Too many AI requests. Please wait a moment.' });
+
+// File types that users may upload
+const ALLOWED_UPLOAD_TYPES = new Set([
+  'image/jpeg', 'image/png', 'image/gif', 'image/webp',
+  'application/pdf',
+  'text/plain', 'text/markdown', 'text/csv',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+]);
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
 // Middleware
-// app.use(cors());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
-app.use(cookieParser());
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
 
+// Basic security headers
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
+  next();
+});
+
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ limit: '5mb', extended: true }));
+app.use(cookieParser());
 
 app.use(cors({
   origin: [
@@ -27,13 +101,11 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization"]
 }));
 
-app.options("*", cors()); // IMPORTANT
-
 // Configure multer for file uploads
 const storage = multer.memoryStorage();
 const upload = multer({ 
   storage: storage,
-  limits: { fileSize: 50 * 1024 * 1024 } // 50MB limit
+  limits: { fileSize: 10 * 1024 * 1024 } // 10MB limit
 });
 
 // Connect to MongoDB Atlas or fallback to local MongoDB
@@ -58,9 +130,21 @@ const Folder = require('./models/Folder');
 const StudySession = require('./models/StudySession');
 
 // User authentication routes
-app.post('/api/auth/signup', async (req, res) => {
+app.post('/api/auth/signup', signupLimiter, async (req, res) => {
   try {
-    const { name, email, password } = req.body;
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = req.body.password;
+
+    if (!name || name.length > 100) {
+      return res.status(400).json({ message: 'Name is required and must be 100 characters or less' });
+    }
+    if (!isEmail(email)) {
+      return res.status(400).json({ message: 'Please enter a valid email address' });
+    }
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({ message: PASSWORD_RULE_MESSAGE });
+    }
     const existingUser = await User.findOne({ email });
     if (existingUser) return res.status(400).json({ message: 'User already exists' });
 
@@ -88,10 +172,14 @@ app.post('/api/auth/signup', async (req, res) => {
   }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
-    const { email, password } = req.body;
-    const user = await User.findOne({ email });
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = req.body.password;
+    if (!email || typeof password !== 'string') {
+      return res.status(400).json({ message: 'Invalid credentials' });
+    }
+    const user = await User.findOne({ email: new RegExp(`^${escapeRegex(email)}$`, 'i') });
     if (!user) return res.status(400).json({ message: 'Invalid credentials' });
 
     const isMatch = await user.comparePassword(password);
@@ -226,38 +314,43 @@ app.post('/api/auth/logout-others', auth, async (req, res) => {
 });
 
 // Request password reset - generates a reset token
-app.post('/api/auth/request-reset', async (req, res) => {
+app.post('/api/auth/request-reset', resetRequestLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
-    const user = await User.findOne({ email });
-    
-    if (!user) {
-      // Don't reveal if email exists in DB for security
-      return res.json({ message: 'If an account with this email exists, you will receive a password reset link shortly.' });
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+
+    if (!isEmail(email)) {
+      return res.status(400).json({ message: 'Please enter a valid email address' });
     }
 
-    // Generate a random reset token
-    const resetToken = require('crypto').randomBytes(32).toString('hex');
-    const resetTokenExpires = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours
+    // Check that the email exists in our database
+    const user = await User.findOne({ email: new RegExp(`^${escapeRegex(email)}$`, 'i') });
+    if (!user) {
+      return res.status(404).json({ message: 'No account found with this email address' });
+    }
 
-    // Save token and expiry to user
-    user.resetToken = resetToken;
+    // Generate a random reset token, valid for 15 minutes only
+    const resetToken = crypto.randomBytes(32).toString('hex');
+    const resetTokenExpires = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes
+
+    // Store only a hash of the token. The raw token goes to the user by email.
+    user.resetToken = hashResetToken(resetToken);
     user.resetTokenExpires = resetTokenExpires;
     await user.save();
 
     // Send email with reset link
-    const emailResult = await sendPasswordResetEmail(email, resetToken);
-    
+    const emailResult = await sendPasswordResetEmail(user.email, resetToken);
+
     if (emailResult.success) {
       res.json({ 
-        message: 'Password reset link has been sent to your email. Please check your inbox and follow the link to reset your password.'
+        message: 'Password reset link has been sent to your email. The link is valid for 15 minutes.'
       });
     } else {
-      // Email failed but token is saved - user can still use the app's reset flow
-      console.error('Email sending failed but token saved:', emailResult.error);
-      res.json({ 
-        message: 'If an account with this email exists, you will receive a password reset link shortly.'
-      });
+      // Clear the token so it cannot be used when the email was not sent
+      user.resetToken = null;
+      user.resetTokenExpires = null;
+      await user.save();
+      console.error('Password reset email failed:', emailResult.error);
+      res.status(500).json({ message: 'Could not send the reset email. Please try again later.' });
     }
   } catch (err) {
     console.error('Reset request error:', err);
@@ -267,7 +360,7 @@ app.post('/api/auth/request-reset', async (req, res) => {
 
 
 // Reset password with token
-app.post('/api/auth/reset-password', async (req, res) => {
+app.post('/api/auth/reset-password', resetPasswordLimiter, async (req, res) => {
   try {
     const { token, newPassword, confirmPassword } = req.body;
 
@@ -275,24 +368,29 @@ app.post('/api/auth/reset-password', async (req, res) => {
       return res.status(400).json({ message: 'Passwords do not match' });
     }
 
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters' });
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({ message: PASSWORD_RULE_MESSAGE });
     }
 
-    // Find user with valid reset token
+    if (typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) {
+      return res.status(400).json({ message: 'This reset link is invalid or has expired. Please request a new one.' });
+    }
+
+    // Find user with valid reset token (the token is stored as a hash)
     const user = await User.findOne({
-      resetToken: token,
+      resetToken: hashResetToken(token),
       resetTokenExpires: { $gt: new Date() }
     });
 
     if (!user) {
-      return res.status(400).json({ message: 'Invalid or expired reset token' });
+      return res.status(400).json({ message: 'This reset link is invalid or has expired. Please request a new one.' });
     }
 
-    // Update password
+    // Update password and end all existing sessions
     user.password = newPassword;
     user.resetToken = null;
     user.resetTokenExpires = null;
+    user.tokensValidAfter = new Date();
     await user.save();
 
     res.json({ message: 'Password reset successfully' });
@@ -303,7 +401,7 @@ app.post('/api/auth/reset-password', async (req, res) => {
 });
 
 // Change password for logged-in users
-app.post('/api/auth/change-password', auth, async (req, res) => {
+app.post('/api/auth/change-password', auth, changePasswordLimiter, async (req, res) => {
   try {
     const { currentPassword, newPassword, confirmPassword } = req.body;
 
@@ -311,8 +409,8 @@ app.post('/api/auth/change-password', auth, async (req, res) => {
       return res.status(400).json({ message: 'Passwords do not match' });
     }
 
-    if (newPassword.length < 6) {
-      return res.status(400).json({ message: 'Password must be at least 6 characters' });
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({ message: PASSWORD_RULE_MESSAGE });
     }
 
     const user = await User.findById(req.user.id);
@@ -326,11 +424,22 @@ app.post('/api/auth/change-password', auth, async (req, res) => {
       return res.status(400).json({ message: 'Current password is incorrect' });
     }
 
-    // Update password
+    // Update password and end all existing sessions
     user.password = newPassword;
+    user.tokensValidAfter = new Date();
     await user.save();
 
-    res.json({ message: 'Password changed successfully' });
+    // Wait 1s so the new token is accepted, then issue a fresh token for this session
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    const newToken = jwt.sign({ id: user._id, isAdmin: user.isAdmin }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    res.cookie('token', newToken, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      maxAge: 7 * 24 * 60 * 60 * 1000 // 7 days
+    });
+
+    res.json({ message: 'Password changed successfully', token: newToken });
   } catch (err) {
     console.error('Change password error:', err);
     res.status(500).json({ message: 'Server error' });
@@ -341,10 +450,29 @@ app.post('/api/auth/change-password', auth, async (req, res) => {
 app.put('/api/auth/profile', auth, async (req, res) => {
   try {
     const { name, major, location, bio, avatar, banner } = req.body;
-    
+
+    // Validate field types and lengths
+    const rules = [
+      ['name', name, 100],
+      ['major', major, 100],
+      ['location', location, 100],
+      ['bio', bio, 1000],
+      ['avatar', avatar, 2 * 1024 * 1024],
+      ['banner', banner, 2 * 1024 * 1024]
+    ];
+    for (const [field, value, maxLength] of rules) {
+      if (value === undefined) continue;
+      if (typeof value !== 'string' || value.length > maxLength) {
+        return res.status(400).json({ message: `Invalid ${field}` });
+      }
+    }
+    if (name !== undefined && !name.trim()) {
+      return res.status(400).json({ message: 'Name cannot be empty' });
+    }
+
     // Build update object with only provided fields
     const updateData = {};
-    if (name !== undefined) updateData.name = name;
+    if (name !== undefined) updateData.name = name.trim();
     if (major !== undefined) updateData.major = major;
     if (location !== undefined) updateData.location = location;
     if (bio !== undefined) updateData.bio = bio;
@@ -364,7 +492,7 @@ app.put('/api/auth/profile', auth, async (req, res) => {
     res.json({ user });
   } catch (err) {
     console.error('Profile update error:', err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
@@ -625,6 +753,10 @@ app.post('/api/folders/:folderId/files', auth, upload.single('file'), async (req
       sizeStr = `${(sizeInBytes / (1024 * 1024)).toFixed(2)} MB`;
     }
     
+    if (!ALLOWED_UPLOAD_TYPES.has(req.file.mimetype)) {
+      return res.status(400).json({ message: 'This file type is not allowed' });
+    }
+
     // Create file object
     const newFile = {
       id: fileId,
@@ -668,8 +800,9 @@ app.get('/api/folders/:folderId/files/:fileId', auth, async (req, res) => {
 
     // Convert base64 back to buffer and send
     const fileBuffer = Buffer.from(file.data, 'base64');
+    const safeName = (file.name || 'file').replace(/[^\w.\- ]/g, '_');
     res.setHeader('Content-Type', file.type);
-    res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     res.send(fileBuffer);
   } catch (err) {
     res.status(500).json({ message: 'Server error' });
@@ -959,7 +1092,20 @@ app.post('/api/admin/register-student', auth, async (req, res) => {
       return res.status(403).json({ message: 'Unauthorized - Admin access required' });
     }
 
-    const { name, email, password, major } = req.body;
+    const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
+    const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = req.body.password;
+    const major = typeof req.body.major === 'string' ? req.body.major.trim() : 'Not Set';
+
+    if (!name || name.length > 100) {
+      return res.status(400).json({ message: 'Name is required and must be 100 characters or less' });
+    }
+    if (!isEmail(email)) {
+      return res.status(400).json({ message: 'Please enter a valid email address' });
+    }
+    if (!isStrongPassword(password)) {
+      return res.status(400).json({ message: PASSWORD_RULE_MESSAGE });
+    }
 
     // Check if email already exists
     const existingUser = await User.findOne({ email });
@@ -988,7 +1134,7 @@ app.post('/api/admin/register-student', auth, async (req, res) => {
     res.json({ user: userResponse, message: 'Student registered successfully' });
   } catch (err) {
     console.error('Student registration error:', err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+    res.status(500).json({ message: 'Server error' });
   }
 });
 
@@ -1019,10 +1165,79 @@ app.delete('/api/admin/users/:id', auth, async (req, res) => {
   }
 });
 
-// Gemini API proxy (for secure API calls)
-app.post('/api/gemini', async (req, res) => {
-  // TODO: Proxy requests to Gemini API using your API key
-  res.json({ response: 'AI response' });
+// Gemini API proxy: keeps the API key on the server and requires a logged-in user
+app.post('/api/gemini', auth, geminiLimiter, async (req, res) => {
+  try {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      console.error('Gemini error: GEMINI_API_KEY is not set');
+      return res.status(500).json({ message: 'AI service is not configured' });
+    }
+
+    const rawHistory = Array.isArray(req.body.history) ? req.body.history : [];
+    if (rawHistory.length === 0 || rawHistory.length > 40) {
+      return res.status(400).json({ message: 'Invalid chat history' });
+    }
+
+    const history = [];
+    for (const item of rawHistory) {
+      if (!item || (item.role !== 'user' && item.role !== 'model') || !Array.isArray(item.parts)) {
+        return res.status(400).json({ message: 'Invalid chat history' });
+      }
+      const text = item.parts.map(p => (p && typeof p.text === 'string' ? p.text : '')).join('');
+      if (!text || text.length > 8000) {
+        return res.status(400).json({ message: 'Invalid chat message' });
+      }
+      history.push({ role: item.role, parts: [{ text }] });
+    }
+
+    const model = process.env.GEMINI_MODEL || 'gemini-3-flash-preview';
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+    const geminiRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: history,
+        systemInstruction: {
+          parts: [{ text: 'You are a helpful study assistant. Provide concise, encouraging academic advice, explain difficult concepts, and help students organize their study time. Keep responses friendly and motivating.' }]
+        }
+      })
+    });
+
+    if (!geminiRes.ok) {
+      const errText = await geminiRes.text();
+      console.error('Gemini API error:', geminiRes.status, errText.slice(0, 300));
+      return res.status(502).json({ message: 'AI service error' });
+    }
+
+    const data = await geminiRes.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const text = parts.map(p => p.text || '').join('');
+    res.json({ response: text || "I'm sorry, I couldn't process that." });
+  } catch (err) {
+    console.error('Gemini proxy error:', err.message);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
+// Handle body and upload size errors without leaking details
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err && err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ message: 'File is too large. Maximum size is 10MB.' });
+  }
+  if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+    return res.status(413).json({ message: 'Request is too large' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ message: 'Invalid request body' });
+  }
+  console.error('Unhandled error:', err && err.message);
+  res.status(500).json({ message: 'Server error' });
 });
 
 if (require.main === module) {

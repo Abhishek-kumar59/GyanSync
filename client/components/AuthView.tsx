@@ -9,6 +9,11 @@ interface AuthViewProps {
 
 type AuthMode = 'login' | 'signup' | 'forgot' | 'reset' | 'admin' | 'forgot-sent';
 
+const PASSWORD_RULE_MESSAGE = 'Password must be at least 8 characters and include a letter, a number, and a special character.';
+const isStrongPassword = (value: string) =>
+  value.length >= 8 && value.length <= 128 &&
+  /[A-Za-z]/.test(value) && /\d/.test(value) && /[^A-Za-z0-9]/.test(value);
+
 export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
   const [mode, setMode] = useState<AuthMode>('login');
   const [email, setEmail] = useState('');
@@ -113,11 +118,12 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
           setLoading(false);
           return;
         }
-        if (newPassword.length < 6) {
-          setError('Password must be at least 6 characters');
+        if (!isStrongPassword(newPassword)) {
+          setError(PASSWORD_RULE_MESSAGE);
           setLoading(false);
           return;
         }
+
         const response = await authService.resetPassword(resetToken, newPassword, confirmPassword);
         setSuccess('Password reset successfully! Redirecting to login...');
         setTimeout(() => {
@@ -128,6 +134,11 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
           setEmail('');
         }, 2000);
       } else if (mode === 'signup') {
+        if (!isStrongPassword(password)) {
+          setError(PASSWORD_RULE_MESSAGE);
+          setLoading(false);
+          return;
+        }
         const response = await authService.signup(name, email, password);
         localStorage.setItem('token', response.token);
         onLogin(response.user);
@@ -214,20 +225,6 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
             {mode === 'reset' && (
               <>
                 <div className="space-y-1">
-                  <label className="text-xs font-bold text-slate-400 uppercase tracking-widest ml-1">Reset Token (from email)</label>
-                  <div className="relative">
-                    <Lock size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
-                    <input 
-                      type="text" 
-                      value={resetToken}
-                      onChange={(e) => setResetToken(e.target.value)}
-                      placeholder="Paste the token from your email" 
-                      required
-                      className="w-full bg-slate-50/50 border border-slate-200 rounded-2xl pl-12 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-[#F48B29] focus:border-transparent transition-all"
-                    />
-                  </div>
-                </div>
-                <div className="space-y-1">
                   <label className="text-xs font-bold text-slate-400 uppercase tracking-widest ml-1">New Password</label>
                   <div className="relative">
                     <Lock size={18} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -237,6 +234,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
                       onChange={(e) => setNewPassword(e.target.value)}
                       placeholder="••••••••" 
                       required
+                      minLength={8}
                       className="w-full bg-slate-50/50 border border-slate-200 rounded-2xl pl-12 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-[#F48B29] focus:border-transparent transition-all"
                     />
                   </div>
@@ -251,10 +249,14 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
                       onChange={(e) => setConfirmPassword(e.target.value)}
                       placeholder="••••••••" 
                       required
+                      minLength={8}
                       className="w-full bg-slate-50/50 border border-slate-200 rounded-2xl pl-12 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-[#F48B29] focus:border-transparent transition-all"
                     />
                   </div>
                 </div>
+                <p className="text-xs text-slate-500 ml-1">
+                  At least 8 characters, with a letter, a number, and a special character.
+                </p>
               </>
             )}
 
@@ -288,6 +290,11 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
                     className="w-full bg-slate-50/50 border border-slate-200 rounded-2xl pl-12 pr-4 py-3.5 outline-none focus:ring-2 focus:ring-[#F48B29] focus:border-transparent transition-all"
                   />
                 </div>
+                {mode === 'signup' && (
+                  <p className="text-xs text-slate-500 ml-1 pt-1">
+                    At least 8 characters, with a letter, a number, and a special character.
+                  </p>
+                )}
               </div>
             )}
 
@@ -299,7 +306,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ onLogin }) => {
                   We've sent a password reset link to <strong>{resetEmail}</strong>
                 </p>
                 <p className="text-xs text-slate-500">
-                  The link will expire in 24 hours. If you don't see the email, check your spam folder.
+                  The link will expire in 15 minutes. If you don't see the email, check your spam folder.
                 </p>
               </div>
             )}

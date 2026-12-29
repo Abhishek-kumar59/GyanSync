@@ -43,8 +43,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ profile, onUpdatePro
         return;
       }
 
-      if (newPassword.length < 6) {
-        setPasswordError('New password must be at least 6 characters');
+      if (
+        newPassword.length < 8 ||
+        newPassword.length > 128 ||
+        !/[A-Za-z]/.test(newPassword) ||
+        !/\d/.test(newPassword) ||
+        !/[^A-Za-z0-9]/.test(newPassword)
+      ) {
+        setPasswordError('Password must be at least 8 characters and include a letter, a number, and a special character');
         setPasswordLoading(false);
         return;
       }
@@ -55,7 +61,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ profile, onUpdatePro
         return;
       }
 
-      await authService.changePassword(currentPassword, newPassword, confirmPassword);
+      const result = await authService.changePassword(currentPassword, newPassword, confirmPassword);
+      // The server ends old sessions and sends a fresh token for this session.
+      if (result && (result as any).token) localStorage.setItem('token', (result as any).token);
       setPasswordSuccess('Password changed successfully!');
       
       // Reset form

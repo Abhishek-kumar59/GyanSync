@@ -1,7 +1,7 @@
 const nodemailer = require('nodemailer');
 
 // Use CLIENT_URL from env, or fallback to localhost for development
-const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
+const clientUrl = (process.env.CLIENT_URL || 'http://localhost:5173').replace(/\/$/, '');
 
 
 // Configure your email service here
@@ -14,7 +14,7 @@ const transporter = nodemailer.createTransport({
   secure: false, // use TLS
   auth: {
     user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASSWORD
+    pass: (process.env.EMAIL_PASSWORD || '').replace(/\s+/g, '') // Gmail app password: remove spaces
   }
 });
 
@@ -32,11 +32,9 @@ transporter.verify((error, success) => {
 const sendPasswordResetEmail = async (email, resetToken) => {
   try {
     const resetUrl = `${clientUrl}/reset?token=${resetToken}`;
-    console.log(`📧 Sending reset email with link: ${resetUrl}`);
-    
+
     const mailOptions = {
-      // from: process.env.EMAIL_USER,
-      from: 'Gyan-Sync',
+      from: `Gyan-Sync <${process.env.EMAIL_USER}>`,
       to: email,
       subject: 'GyanSync - Password Reset Request',
       html: getPasswordResetTemplate(resetUrl)
@@ -88,7 +86,7 @@ const getPasswordResetTemplate = (resetUrl) => {
             <p>Or copy and paste this link in your browser:</p>
             <p class="reset-link">${resetUrl}</p>
             
-            <p><strong>Important:</strong> This reset link will expire in 24 hours.</p>
+            <p><strong>Important:</strong> This reset link will expire in 15 minutes.</p>
             
             <div class="warning">
               ⚠️ If you did not request a password reset, please ignore this email and your password will remain unchanged. If you believe your account is at risk, please contact our support team immediately.
@@ -108,8 +106,7 @@ const getPasswordResetTemplate = (resetUrl) => {
 const sendWelcomeEmail = async (email, name) => {
   try {
     const mailOptions = {
-      // from: process.env.EMAIL_USER,
-      from: 'Gyan-Sync',
+      from: `Gyan-Sync <${process.env.EMAIL_USER}>`,
       to: email,
       subject: 'Welcome to GyanSync - Your Account is Ready!',
       html: getWelcomeTemplate(name)

@@ -299,7 +299,7 @@ export const authService = {
     return response.data;
   },
 
-  async changePassword(currentPassword: string, newPassword: string, confirmPassword: string): Promise<{ message: string }> {
+  async changePassword(currentPassword: string, newPassword: string, confirmPassword: string): Promise<{ message: string; token?: string }> {
     const token = localStorage.getItem('token');
     const response = await axios.post(`${API_URL}/auth/change-password`, 
       { currentPassword, newPassword, confirmPassword },
